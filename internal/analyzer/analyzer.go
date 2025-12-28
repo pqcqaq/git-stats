@@ -2,8 +2,10 @@ package analyzer
 
 import (
 	"fmt"
+	"runtime"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/go-git/go-git/v5"
@@ -16,10 +18,13 @@ import (
 
 // Analyzer Git 仓库分析器
 type Analyzer struct {
-	repo        *git.Repository
-	filter      *utils.FileFilter
-	opts        models.FilterOptions
-	commitCache []*object.Commit
+	repo         *git.Repository
+	filter       *utils.FileFilter
+	opts         models.FilterOptions
+	commitCache  []*object.Commit
+	changesCache sync.Map // map[string]commitChanges - commit hash -> changes
+	workerCount  int
+	repoMutex    sync.Mutex // 保护对 repository 的访问，因为 go-git 不是线程安全的
 }
 
 // NewAnalyzer 创建分析器
@@ -29,10 +34,17 @@ func NewAnalyzer(repoPath string, opts models.FilterOptions) (*Analyzer, error) 
 		return nil, fmt.Errorf("无法打开仓库: %w", err)
 	}
 
+	// 使用CPU核心数作为worker数量
+	workerCount := runtime.NumCPU()
+	if workerCount < 2 {
+		workerCount = 2
+	}
+
 	return &Analyzer{
-		repo:   repo,
-		filter: utils.NewFileFilter(opts.IncludeGlob, opts.ExcludeGlob),
-		opts:   opts,
+		repo:        repo,
+		filter:      utils.NewFileFilter(opts.IncludeGlob, opts.ExcludeGlob),
+		opts:        opts,
+		workerCount: workerCount,
 	}, nil
 }
 
@@ -85,12 +97,59 @@ func (a *Analyzer) GetAllCommits() ([]*object.Commit, error) {
 	return commits, nil
 }
 
+// precomputeChanges 并行预计算所有提交的变更
+func (a *Analyzer) precomputeChanges(commits []*object.Commit) {
+	var wg sync.WaitGroup
+	jobs := make(chan *object.Commit, len(commits))
+
+	// 启动worker池
+	for i := 0; i < a.workerCount; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for c := range jobs {
+				hash := c.Hash.String()
+				// 检查是否已缓存
+				if _, ok := a.changesCache.Load(hash); !ok {
+					// 加锁保护对 repository 的访问
+					a.repoMutex.Lock()
+					changes, _ := a.getCommitChanges(c)
+					a.repoMutex.Unlock()
+
+					a.changesCache.Store(hash, changes)
+				}
+			}
+		}()
+	}
+
+	// 发送任务
+	for _, c := range commits {
+		jobs <- c
+	}
+	close(jobs)
+	wg.Wait()
+}
+
+// getCommitChangesWithCache 从缓存获取或计算提交变更
+func (a *Analyzer) getCommitChangesWithCache(c *object.Commit) commitChanges {
+	hash := c.Hash.String()
+	if cached, ok := a.changesCache.Load(hash); ok {
+		return cached.(commitChanges)
+	}
+	changes, _ := a.getCommitChanges(c)
+	a.changesCache.Store(hash, changes)
+	return changes
+}
+
 // GetAuthors 获取所有作者
 func (a *Analyzer) GetAuthors() ([]models.AuthorStats, error) {
 	commits, err := a.GetAllCommits()
 	if err != nil {
 		return nil, err
 	}
+
+	// 并行预计算所有变更
+	a.precomputeChanges(commits)
 
 	authorMap := make(map[string]*models.AuthorStats)
 
@@ -115,13 +174,11 @@ func (a *Analyzer) GetAuthors() ([]models.AuthorStats, error) {
 			stats.LastCommit = c.Author.When
 		}
 
-		// 计算变更统计
-		changes, err := a.getCommitChanges(c)
-		if err == nil {
-			stats.Additions += changes.additions
-			stats.Deletions += changes.deletions
-			stats.FilesChanged += changes.files
-		}
+		// 从缓存获取变更统计
+		changes := a.getCommitChangesWithCache(c)
+		stats.Additions += changes.additions
+		stats.Deletions += changes.deletions
+		stats.FilesChanged += changes.files
 	}
 
 	var result []models.AuthorStats
@@ -191,6 +248,9 @@ func (a *Analyzer) GetDailyStats() ([]models.DailyStats, error) {
 		return nil, err
 	}
 
+	// 并行预计算所有变更
+	a.precomputeChanges(commits)
+
 	dailyMap := make(map[string]*models.DailyStats)
 	authorSet := make(map[string]map[string]bool)
 
@@ -206,11 +266,10 @@ func (a *Analyzer) GetDailyStats() ([]models.DailyStats, error) {
 		daily.Commits++
 		authorSet[dateKey][c.Author.Email] = true
 
-		changes, err := a.getCommitChanges(c)
-		if err == nil {
-			daily.Additions += changes.additions
-			daily.Deletions += changes.deletions
-		}
+		// 从缓存获取变更统计
+		changes := a.getCommitChangesWithCache(c)
+		daily.Additions += changes.additions
+		daily.Deletions += changes.deletions
 	}
 
 	var result []models.DailyStats
@@ -236,42 +295,71 @@ func (a *Analyzer) GetFileStats() ([]models.FileStats, error) {
 		return nil, err
 	}
 
-	fileMap := make(map[string]*models.FileStats)
+	// 使用sync.Map支持并发写入
+	var fileMapSync sync.Map
+	var mu sync.Mutex
 
-	for _, c := range commits {
-		changes, err := a.getCommitFileChanges(c)
-		if err != nil {
-			continue
-		}
+	// 并行处理提交
+	var wg sync.WaitGroup
+	jobs := make(chan *object.Commit, len(commits))
 
-		for _, fc := range changes {
-			if !a.filter.Match(fc.name) {
-				continue
-			}
+	for i := 0; i < a.workerCount; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for c := range jobs {
+				// 加锁保护对 repository 的访问
+				a.repoMutex.Lock()
+				changes, err := a.getCommitFileChanges(c)
+				a.repoMutex.Unlock()
 
-			if _, exists := fileMap[fc.name]; !exists {
-				fileMap[fc.name] = &models.FileStats{
-					Path:    fc.name,
-					Authors: make(map[string]int),
+				if err != nil {
+					continue
+				}
+
+				for _, fc := range changes {
+					if !a.filter.Match(fc.name) {
+						continue
+					}
+
+					mu.Lock()
+					var stats *models.FileStats
+					if val, exists := fileMapSync.Load(fc.name); exists {
+						stats = val.(*models.FileStats)
+					} else {
+						stats = &models.FileStats{
+							Path:    fc.name,
+							Authors: make(map[string]int),
+						}
+						fileMapSync.Store(fc.name, stats)
+					}
+
+					stats.Commits++
+					stats.Additions += fc.additions
+					stats.Deletions += fc.deletions
+					stats.Authors[c.Author.Email]++
+
+					if stats.LastModified.IsZero() || c.Author.When.After(stats.LastModified) {
+						stats.LastModified = c.Author.When
+					}
+					mu.Unlock()
 				}
 			}
-
-			stats := fileMap[fc.name]
-			stats.Commits++
-			stats.Additions += fc.additions
-			stats.Deletions += fc.deletions
-			stats.Authors[c.Author.Email]++
-
-			if stats.LastModified.IsZero() || c.Author.When.After(stats.LastModified) {
-				stats.LastModified = c.Author.When
-			}
-		}
+		}()
 	}
 
+	for _, c := range commits {
+		jobs <- c
+	}
+	close(jobs)
+	wg.Wait()
+
+	// 转换为切片
 	var result []models.FileStats
-	for _, s := range fileMap {
-		result = append(result, *s)
-	}
+	fileMapSync.Range(func(key, value interface{}) bool {
+		result = append(result, *value.(*models.FileStats))
+		return true
+	})
 
 	// 按提交数排序
 	sort.Slice(result, func(i, j int) bool {
@@ -431,6 +519,9 @@ func (a *Analyzer) GetSummary() (map[string]interface{}, error) {
 		return nil, err
 	}
 
+	// 并行预计算所有变更
+	a.precomputeChanges(commits)
+
 	authors := make(map[string]bool)
 	var totalAdditions, totalDeletions int
 	var firstCommit, lastCommit time.Time
@@ -445,7 +536,8 @@ func (a *Analyzer) GetSummary() (map[string]interface{}, error) {
 			firstCommit = c.Author.When
 		}
 
-		changes, _ := a.getCommitChanges(c)
+		// 从缓存获取变更统计
+		changes := a.getCommitChangesWithCache(c)
 		totalAdditions += changes.additions
 		totalDeletions += changes.deletions
 	}
